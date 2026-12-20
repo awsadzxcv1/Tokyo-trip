@@ -256,6 +256,14 @@ th{color:#aabbd0}td{border-color:var(--line)}.empty{color:#9eacc0}.flight-mid{co
   <div class="grid">
     <article class="card span-12">
       <h2>四人共同記帳</h2><p class="sub">每筆支出可指定付款人及分攤成員，系統會計算每個人的應收／應付與結清狀態。</p>
+      <div class="notice" id="cloudSyncPanel">
+        <b>旅行記帳雲端同步</b><div id="cloudSyncStatus" style="margin:5px 0 9px">尚未連線。完成 Supabase 設定後，輸入大家共用的旅行密碼即可同步。</div>
+        <div class="formgrid" style="align-items:end">
+          <div class="field"><label for="tripPassword">共用旅行密碼</label><input id="tripPassword" type="password" autocomplete="current-password" placeholder="輸入旅行密碼"></div>
+          <div><button class="btn primary" id="connectCloud" type="button">連線／同步</button> <button class="btn small" id="disconnectCloud" type="button">登出</button></div>
+        </div>
+        <div style="font-size:11px;margin-top:7px">所有旅伴使用同一組密碼。請勿使用重要帳號的密碼。</div>
+      </div>
       <div class="formgrid">
         <div class="field"><label>成員 1</label><input id="member0" value="婉伶"></div>
         <div class="field"><label>成員 2</label><input id="member1" value="育澤"></div>
@@ -427,7 +435,37 @@ if(!Array.isArray(state.packingByMember)){
 }
 state.packingByMember=Array.from({length:4},(_,i)=>state.packingByMember[i]||({checks:JSON.parse(JSON.stringify(initialChecks)),checked:{}}));
 let packingOwner=0;
-function save(){persistState(state);}
+// Supabase 雲端同步設定：建立 Supabase 專案後，將網址與 anon/public key 填在下方。
+// anon key 可以放在前端，但資料表必須只透過下方已驗證旅行密碼的 RPC 存取。
+const SUPABASE_URL="https://lktbajzrhqcjfehaepni.supabase.co";
+const SUPABASE_ANON_KEY="sb_publishable_3AiNfhycdHSEJS8T3ciXXw_Yx-eOgEQ";
+let cloudPassword="",cloudReady=false,cloudApplying=false,cloudSaveTimer=null,lastCloudUpdated="";
+function cloudConfigured(){return SUPABASE_URL.startsWith("https://")&&!SUPABASE_URL.includes("YOUR_")&&SUPABASE_ANON_KEY&&!SUPABASE_ANON_KEY.includes("YOUR_");}
+function setCloudStatus(message,kind=""){
+ const el=document.getElementById("cloudSyncStatus");if(el){el.textContent=message;el.style.color=kind==="ok"?"#35634d":kind==="error"?"#9b4038":"";}
+}
+async function cloudRpc(name,body){
+ const response=await fetch(SUPABASE_URL+"/rest/v1/rpc/"+name,{method:"POST",headers:{"Content-Type":"application/json","apikey":SUPABASE_ANON_KEY,"Authorization":"Bearer "+SUPABASE_ANON_KEY},body:JSON.stringify(body)});
+ const result=await response.json().catch(()=>({}));if(!response.ok)throw new Error(result.message||result.msg||"雲端連線失敗（"+response.status+"）");return result;
+}
+function sharedLedger(){return {members:state.members,expenses:state.expenses,settled:state.settled};}
+function applySharedLedger(data){if(!data||!Array.isArray(data.members)||!Array.isArray(data.expenses))return;cloudApplying=true;state.members=data.members;state.expenses=data.expenses;state.settled=data.settled||{};persistState(state);renderMembers();renderExpenses();cloudApplying=false;}
+async function pullCloud(silent=false){
+ const result=await cloudRpc("get_trip_state",{p_password:cloudPassword});
+ if(result&&result.data&&result.updated_at&&result.updated_at!==lastCloudUpdated){applySharedLedger(result.data);lastCloudUpdated=result.updated_at;if(!silent)setCloudStatus("已同步雲端記帳資料。", "ok");}
+}
+async function pushCloud(){if(!cloudReady||cloudApplying)return;try{const result=await cloudRpc("save_trip_state",{p_password:cloudPassword,p_data:sharedLedger()});if(result&&result.updated_at)lastCloudUpdated=result.updated_at;setCloudStatus("雲端同步完成 · "+new Date().toLocaleTimeString("zh-TW"),"ok");}catch(err){setCloudStatus("同步失敗："+err.message,"error");}}
+function queueCloudSave(){if(!cloudReady||cloudApplying)return;clearTimeout(cloudSaveTimer);cloudSaveTimer=setTimeout(pushCloud,450);}
+document.getElementById("connectCloud").onclick=async()=>{
+ if(!cloudConfigured()){setCloudStatus("尚未設定 Supabase。請先依附上的設定說明填入 SUPABASE_URL 與 SUPABASE_ANON_KEY，再重新發布網站。","error");return;}
+ const password=document.getElementById("tripPassword").value.trim();if(!password){setCloudStatus("請先輸入共用旅行密碼。","error");return;}
+ cloudPassword=password;setCloudStatus("正在連線與讀取雲端資料…");
+ try{const result=await cloudRpc("get_trip_state",{p_password:cloudPassword});if(result&&result.data){applySharedLedger(result.data);lastCloudUpdated=result.updated_at||"";cloudReady=true;setCloudStatus("連線成功！此裝置已加入共同記帳。","ok");}else throw new Error("雲端資料格式不正確。");}
+ catch(err){cloudReady=false;cloudPassword="";setCloudStatus("連線失敗："+err.message,"error");}
+};
+document.getElementById("disconnectCloud").onclick=()=>{cloudReady=false;cloudPassword="";document.getElementById("tripPassword").value="";clearInterval(window.tripCloudPoll);setCloudStatus("已登出雲端同步；本機資料仍保留。");};
+window.tripCloudPoll=setInterval(async()=>{if(!cloudReady)return;try{await pullCloud(true);}catch(err){setCloudStatus("雲端讀取失敗："+err.message,"error");}},6000);
+function save(){persistState(state);queueCloudSave();}
 function esc(s){return String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
 document.querySelectorAll(".nav button").forEach(b=>b.addEventListener("click",()=>{document.querySelectorAll(".nav button").forEach(x=>x.classList.remove("active"));document.querySelectorAll(".page").forEach(x=>x.classList.remove("active"));b.classList.add("active");document.getElementById(b.dataset.page).classList.add("active");}));
 let currentDay=0;
